@@ -2,6 +2,7 @@
   "name": "modu-ai",
   "version": "0.1.0",
   "private": true,
+  "description": "Open-source project for easy search across Korean government and public-institution AI search services, served through an OpenAI-compatible LLM router",
   "type": "module",
   "scripts": {
     "ask": "bun run src/cli.ts ask",
