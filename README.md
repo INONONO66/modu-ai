@@ -125,6 +125,9 @@ OpenAI 형식에 더해 다음을 지원합니다.
 7. 캐시: 기관 설정 페이지와 모델 목록은 10분, 모델 조회 실패는 1분 기억합니다. 같은 기관을 동시에
    조회하면 요청 하나로 합칩니다.
 
+구조는 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)의 모델 레지스트리, 프로바이더
+선택, 쿨다운 전략을 이 대상에 맞게 작게 옮긴 것입니다.
+
 ## 라이브러리로 쓰기
 
 ```ts
@@ -151,22 +154,6 @@ console.log(answer.text, answer.model, answer.target, answer.attempts);
 
 다른 백엔드를 붙이려면 `LlmProvider`(`listModels`, `listTargets`, `stream`)를 구현해
 `LlmRouter`의 `providers`에 추가합니다. 재시도와 쿨다운은 `Balancer`를 그대로 재사용할 수 있습니다.
-
-## 운영 메모
-
-- 첫 토큰까지 보통 6~16초 걸립니다. 기관이 먼저 자체 검색을 한 뒤에 답변을 생성하기 때문입니다.
-- 기관별 허용 모델과 기본 모델은 수시로 바뀝니다. 고정 목록 대신 매번 기관 설정에서 확인합니다.
-- 상류는 검색 결과를 바탕으로만 답합니다. 검색 소스를 모두 끄면 답변 없이 끝나므로, 검색 없는
-  순수 LLM 호출은 할 수 없습니다.
-- 특정 지역 정보는 `--to`·`institution`으로 기관을 고정하는 편이 정확합니다.
-- `AIPRO_VISITOR_ID`를 설정하면 방문자 ID를 고정하고, 없으면 시도마다 새로 만듭니다. 방문자 ID
-  회전은 기관의 사용자별 한도와 충돌할 수 있으니 대량 호출에는 쓰지 마세요. 취소한 요청도 상류에서는
-  사용량으로 집계될 수 있습니다.
-- TLS 검증은 유지합니다. 일부 `*.han.kr` 서버가 보내지 않는 Sectigo 중간 CA는
-  `certs/sectigo-public-server-auth-ca-dv-r36.pem`으로 보완합니다.
-
-구조는 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)의 모델 레지스트리, 프로바이더
-선택, 쿨다운 전략을 이 대상에 맞게 작게 옮긴 것입니다.
 
 ## 기여하기
 
