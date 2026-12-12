@@ -1,6 +1,10 @@
-import { institutionSchema, type Institution } from './types.ts';
+export type Institution = {
+  readonly host: string;
+  readonly name: string;
+  readonly botId: string;
+};
 
-const entries = [
+export const institutions: readonly Institution[] = [
   { host: 'ansan.han.kr', name: '안산시청', botId: 'ce841bbe-a941-43be-a837-30cd0fa69a8a' },
   {
     host: 'anseong.han.kr',
@@ -87,11 +91,21 @@ const entries = [
   { host: 'yuseong.han.kr', name: '유성구청', botId: '0e0c4710-7aa9-4f50-a8f8-a203927e9db6' },
 ];
 
-export const catalog: readonly Institution[] = entries.map((entry) =>
-  institutionSchema.parse(entry),
-);
+const normalize = (value: string): string => value.replaceAll(/\s+/g, '').toLowerCase();
 
-export const findInstitution = (selector: string): Institution | undefined =>
-  catalog.find(
-    (institution) => institution.host === selector || institution.host.split('.')[0] === selector,
+export const slugOf = (institution: Institution): string =>
+  institution.host.slice(0, institution.host.indexOf('.'));
+
+export const selectInstitutions = (
+  selector: string,
+  from: readonly Institution[] = institutions,
+): readonly Institution[] => {
+  const needle = normalize(selector);
+  if (needle === '') return [];
+
+  const exact = from.filter(
+    (institution) => institution.host === needle || slugOf(institution) === needle,
   );
+  if (exact.length > 0) return exact;
+  return from.filter((institution) => normalize(institution.name).includes(needle));
+};

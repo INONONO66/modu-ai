@@ -1,14 +1,16 @@
 import { z } from 'zod';
-import { AiproProtocolError } from './errors.ts';
-import { botId } from './types.ts';
+import { UpstreamProtocolError } from '../core/errors.ts';
+import { BROWSER_USER_AGENT, fetchUpstream } from './http.ts';
+import type { Institution } from './institutions.ts';
 
-export const instanceConfigSchema = z.object({
+const instanceConfigSchema = z.object({
   dbName: z.string().min(1),
-  botId: z.string().uuid().transform(botId),
   settings: z.record(z.string(), z.unknown()),
 });
 
 export type InstanceConfig = z.infer<typeof instanceConfigSchema>;
+
+export type ConfigLoader = (institution: Institution) => Promise<InstanceConfig>;
 
 const objectAt = (html: string, from: number): string | undefined => {
   const start = html.indexOf('{', from);
@@ -42,30 +44,35 @@ const objectAt = (html: string, from: number): string | undefined => {
   return undefined;
 };
 
-const declaration = (html: string, name: string): string | undefined => {
-  const pattern = new RegExp(`const\\s+${name}\\s*=\\s*["']([^"']+)["']`);
-  return pattern.exec(html)?.[1];
-};
+const declaration = (html: string, name: string): string | undefined =>
+  new RegExp(`const\\s+${name}\\s*=\\s*["']([^"']+)["']`).exec(html)?.[1];
 
 export const parseInstanceConfig = (html: string): InstanceConfig => {
   const assignment = html.search(/window\.moduleConfig\s*=/);
   const settingsJson = assignment === -1 ? undefined : objectAt(html, assignment);
   const dbName = declaration(html, 'db_name');
-  const botIdValue = declaration(html, 'chat_bot_id');
 
-  if (!settingsJson || !dbName || !botIdValue) {
-    throw new AiproProtocolError('기관 검색 페이지에서 설정을 찾지 못했습니다.');
+  if (!settingsJson || !dbName) {
+    throw new UpstreamProtocolError('기관 검색 페이지에서 설정을 찾지 못했습니다.');
   }
 
-  const parsed = instanceConfigSchema.safeParse({
-    dbName,
-    botId: botIdValue,
-    settings: JSON.parse(settingsJson),
-  });
+  const parsed = instanceConfigSchema.safeParse({ dbName, settings: JSON.parse(settingsJson) });
   if (!parsed.success) {
-    throw new AiproProtocolError('기관 검색 페이지 설정 형식이 예상과 다릅니다.');
+    throw new UpstreamProtocolError('기관 검색 페이지 설정 형식이 예상과 다릅니다.');
   }
   return parsed.data;
+};
+
+export const fetchInstanceConfig: ConfigLoader = async (institution) => {
+  const url = new URL(`https://${institution.host}/ai/search/api/user_search.php`);
+  url.searchParams.set('chat_bot_id', institution.botId);
+  url.searchParams.set('query', '');
+
+  const response = await fetchUpstream(url, {
+    timeoutMs: 30_000,
+    headers: { 'user-agent': BROWSER_USER_AGENT, referer: `https://${institution.host}/` },
+  });
+  return parseInstanceConfig(await response.text());
 };
 
 export const isOn = (config: InstanceConfig, key: string): boolean => config.settings[key] === 'on';
@@ -82,3 +89,9 @@ export const countSetting = (config: InstanceConfig, key: string, fallback: numb
   const parsed = Number.parseInt(textSetting(config, key), 10);
   return Number.isNaN(parsed) ? fallback : parsed;
 };
+
+export const listSetting = (config: InstanceConfig, key: string): readonly string[] =>
+  textSetting(config, key)
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item !== '');

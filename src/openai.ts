@@ -1,40 +1,84 @@
 import { z } from 'zod';
-import { AiproModelUnavailableError, AiproUnavailableError, LlmRouteError } from './errors.ts';
-import type { Completion, ModelInfo } from './llm.ts';
-import type { LlmRouter } from './llm-router.ts';
+import {
+  LlmRequestError,
+  LlmRouteError,
+  UpstreamUnavailableError,
+  describeError,
+} from './core/errors.ts';
+import type { LlmRouter, RoutedTarget } from './core/router.ts';
+import type { Completion, CompletionStream, ModelInfo, Source, Usage } from './core/types.ts';
+
+const textPartSchema = z.object({ type: z.literal('text'), text: z.string() });
 
 const messageSchema = z.object({
   role: z.enum(['system', 'developer', 'user', 'assistant']),
-  content: z.string(),
+  content: z.union([
+    z.string(),
+    z.array(textPartSchema).transform((parts) => parts.map((part) => part.text).join('\n')),
+  ]),
 });
 
 const chatCompletionRequestSchema = z.object({
   model: z.string().min(1),
   messages: z.array(messageSchema).min(1),
-  stream: z.boolean().optional().default(false),
+  stream: z.boolean().default(false),
+  stream_options: z.object({ include_usage: z.boolean().default(false) }).nullish(),
   institution: z.string().min(1).optional(),
 });
 
-type OpenAiError = {
+type ErrorBody = {
   readonly message: string;
   readonly type: string;
   readonly code: string;
 };
 
-const json = (body: unknown, status = 200, headers?: HeadersInit): Response =>
-  Response.json(body, headers ? { status, headers } : { status });
+type Failure = {
+  readonly status: number;
+  readonly error: ErrorBody;
+};
 
-const errorResponse = (error: OpenAiError, status: number): Response => json({ error }, status);
+const failureOf = (error: unknown): Failure => {
+  if (error instanceof LlmRequestError) {
+    return {
+      status: 400,
+      error: { message: error.message, type: 'invalid_request_error', code: 'invalid_request' },
+    };
+  }
+  if (error instanceof LlmRouteError) {
+    return {
+      status: 404,
+      error: { message: error.message, type: 'invalid_request_error', code: error.code },
+    };
+  }
+  if (error instanceof UpstreamUnavailableError) {
+    return {
+      status: 503,
+      error: { message: error.message, type: 'server_error', code: 'provider_unavailable' },
+    };
+  }
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return {
+      status: 499,
+      error: { message: '요청이 취소되었습니다.', type: 'request_error', code: 'request_aborted' },
+    };
+  }
+  return {
+    status: 500,
+    error: { message: describeError(error), type: 'server_error', code: 'internal_error' },
+  };
+};
 
-const usage = (
-  completion: Completion,
-): {
-  readonly prompt_tokens: number;
-  readonly completion_tokens: number;
-  readonly total_tokens: number;
-} => {
-  const promptTokens = completion.usage?.input ?? 0;
-  const completionTokens = completion.usage?.output ?? 0;
+const failureResponse = (error: unknown): Response => {
+  const { status, error: body } = failureOf(error);
+  return Response.json({ error: body }, { status });
+};
+
+const invalidRequest = (message: string, code: string, status = 400): Response =>
+  Response.json({ error: { message, type: 'invalid_request_error', code } }, { status });
+
+const usageBody = (usage: Usage | null) => {
+  const promptTokens = usage?.input ?? 0;
+  const completionTokens = usage?.output ?? 0;
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
@@ -42,21 +86,26 @@ const usage = (
   };
 };
 
-const routeHeaders = (completion: Completion): Headers => {
-  const headers = new Headers();
-  headers.set('x-modu-ai-provider', completion.provider);
-  headers.set('x-modu-ai-institution', completion.target);
-  headers.set('x-modu-ai-attempts', String(completion.attempts));
-  return headers;
-};
+const searchResults = (sources: readonly Source[]) =>
+  sources.map((source) => ({ title: source.title, url: source.url }));
 
-const chatResponse = (completion: Completion): Response => {
-  const id = `chatcmpl-${crypto.randomUUID()}`;
-  return json(
+const routeHeaders = (route: Omit<CompletionStream, 'chunks' | 'model'>): Headers =>
+  new Headers({
+    'x-modu-ai-provider': route.provider,
+    'x-modu-ai-institution': route.target.id,
+    'x-modu-ai-attempts': String(route.attempts),
+  });
+
+const completionId = (): string => `chatcmpl-${crypto.randomUUID()}`;
+
+const unixNow = (): number => Math.floor(Date.now() / 1_000);
+
+const chatResponse = (completion: Completion): Response =>
+  Response.json(
     {
-      id,
+      id: completionId(),
       object: 'chat.completion',
-      created: Math.floor(Date.now() / 1_000),
+      created: unixNow(),
       model: completion.model,
       choices: [
         {
@@ -65,47 +114,79 @@ const chatResponse = (completion: Completion): Response => {
           finish_reason: 'stop',
         },
       ],
-      usage: usage(completion),
+      usage: usageBody(completion.usage),
+      search_results: searchResults(completion.sources),
+      related_questions: completion.suggestedQuestions,
     },
-    200,
-    routeHeaders(completion),
+    { headers: routeHeaders(completion) },
   );
-};
 
-const streamResponse = (completion: Completion): Response => {
-  const id = `chatcmpl-${crypto.randomUUID()}`;
-  const created = Math.floor(Date.now() / 1_000);
-  const chunks = [
-    {
+const encoder = new TextEncoder();
+
+const sseFrame = (payload: unknown): Uint8Array =>
+  encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+
+const streamResponse = (stream: CompletionStream, includeUsage: boolean): Response => {
+  const id = completionId();
+  const created = unixNow();
+  const frame = (choices: readonly unknown[], extra: Readonly<Record<string, unknown>> = {}) =>
+    sseFrame({
       id,
       object: 'chat.completion.chunk',
       created,
-      model: completion.model,
-      choices: [
-        {
-          index: 0,
-          delta: { role: 'assistant', content: completion.text },
-          finish_reason: null,
-        },
-      ],
+      model: stream.model,
+      choices,
+      ...extra,
+    });
+  const iterator = stream.chunks[Symbol.asyncIterator]();
+  let first = true;
+
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await iterator.next();
+        if (next.done) {
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+          return;
+        }
+
+        const chunk = next.value;
+        if (chunk.type === 'text') {
+          const delta = first
+            ? { role: 'assistant', content: chunk.text }
+            : { content: chunk.text };
+          first = false;
+          controller.enqueue(frame([{ index: 0, delta, finish_reason: null }]));
+          return;
+        }
+
+        controller.enqueue(
+          frame([{ index: 0, delta: {}, finish_reason: 'stop' }], {
+            search_results: searchResults(chunk.sources),
+            related_questions: chunk.suggestedQuestions,
+          }),
+        );
+        if (includeUsage) controller.enqueue(frame([], { usage: usageBody(chunk.usage) }));
+      } catch (error) {
+        // no-excuse-ok: catch - headers are already sent, so mid-stream failures become an SSE error frame.
+        controller.enqueue(sseFrame({ error: failureOf(error).error }));
+        controller.close();
+      }
     },
-    {
-      id,
-      object: 'chat.completion.chunk',
-      created,
-      model: completion.model,
-      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    async cancel() {
+      await iterator.return?.();
     },
-  ];
-  const body = `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`;
-  const headers = routeHeaders(completion);
+  });
+
+  const headers = routeHeaders(stream);
   headers.set('content-type', 'text/event-stream; charset=utf-8');
   headers.set('cache-control', 'no-cache');
   return new Response(body, { headers });
 };
 
-const modelResponse = (models: readonly ModelInfo[]): Response =>
-  json({
+const modelsResponse = (models: readonly ModelInfo[]): Response =>
+  Response.json({
     object: 'list',
     data: models.map((model) => ({
       id: model.id,
@@ -116,33 +197,46 @@ const modelResponse = (models: readonly ModelInfo[]): Response =>
     })),
   });
 
-const mapError = (error: unknown): Response => {
-  if (error instanceof LlmRouteError || error instanceof AiproModelUnavailableError) {
-    return errorResponse(
-      { message: error.message, type: 'invalid_request_error', code: 'model_not_found' },
-      404,
+const institutionsResponse = (targets: readonly RoutedTarget[]): Response =>
+  Response.json({
+    object: 'list',
+    data: targets.map((target) => ({
+      id: target.id,
+      object: 'institution',
+      name: target.name,
+      provider: target.provider,
+    })),
+  });
+
+const chatCompletion = async (router: LlmRouter, request: Request): Promise<Response> => {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return invalidRequest('요청 본문이 올바른 JSON이 아닙니다.', 'invalid_json');
+    }
+    throw error;
+  }
+
+  const parsed = chatCompletionRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    return invalidRequest(z.prettifyError(parsed.error), 'invalid_request');
+  }
+
+  const completionRequest = {
+    model: parsed.data.model,
+    messages: parsed.data.messages,
+    target: parsed.data.institution,
+    signal: request.signal,
+  };
+  if (parsed.data.stream) {
+    return streamResponse(
+      await router.stream(completionRequest),
+      parsed.data.stream_options?.include_usage ?? false,
     );
   }
-  if (error instanceof AiproUnavailableError) {
-    return errorResponse(
-      { message: error.message, type: 'server_error', code: 'provider_unavailable' },
-      503,
-    );
-  }
-  if (error instanceof DOMException && error.name === 'AbortError') {
-    return errorResponse(
-      { message: '요청이 취소되었습니다.', type: 'request_error', code: 'request_aborted' },
-      499,
-    );
-  }
-  return errorResponse(
-    {
-      message: error instanceof Error ? error.message : String(error),
-      type: 'server_error',
-      code: 'internal_error',
-    },
-    500,
-  );
+  return chatResponse(await router.complete(completionRequest));
 };
 
 export const createOpenAiHandler =
@@ -151,60 +245,26 @@ export const createOpenAiHandler =
     const url = new URL(request.url);
 
     try {
-      if (request.method === 'GET' && url.pathname === '/health') {
-        return json({ status: 'ok' });
-      }
-      if (request.method === 'GET' && url.pathname === '/v1/models') {
-        return modelResponse(await router.listModels(request.signal));
-      }
-      if (request.method !== 'POST' || url.pathname !== '/v1/chat/completions') {
-        return errorResponse(
-          {
-            message: `지원하지 않는 경로입니다: ${request.method} ${url.pathname}`,
-            type: 'invalid_request_error',
-            code: 'route_not_found',
-          },
-          404,
-        );
-      }
-
-      let body: unknown;
-      try {
-        body = await request.json();
-      } catch (error) {
-        if (error instanceof SyntaxError) {
-          return errorResponse(
-            {
-              message: '요청 본문이 올바른 JSON이 아닙니다.',
-              type: 'invalid_request_error',
-              code: 'invalid_json',
-            },
-            400,
-          );
+      if (request.method === 'GET') {
+        switch (url.pathname) {
+          case '/health':
+            return Response.json({ status: 'ok' });
+          case '/v1/models':
+            return modelsResponse(await router.listModels());
+          case '/v1/institutions':
+            return institutionsResponse(router.listTargets(url.searchParams.get('q') ?? undefined));
         }
-        throw error;
       }
-      const parsed = chatCompletionRequestSchema.safeParse(body);
-      if (!parsed.success) {
-        return errorResponse(
-          {
-            message: z.prettifyError(parsed.error),
-            type: 'invalid_request_error',
-            code: 'invalid_request',
-          },
-          400,
-        );
+      if (request.method === 'POST' && url.pathname === '/v1/chat/completions') {
+        return await chatCompletion(router, request);
       }
-
-      const completion = await router.complete({
-        model: parsed.data.model,
-        messages: parsed.data.messages,
-        ...(parsed.data.institution ? { target: parsed.data.institution } : {}),
-        signal: request.signal,
-      });
-      return parsed.data.stream ? streamResponse(completion) : chatResponse(completion);
+      return invalidRequest(
+        `지원하지 않는 경로입니다: ${request.method} ${url.pathname}`,
+        'route_not_found',
+        404,
+      );
     } catch (error) {
       // no-excuse-ok: catch - HTTP boundary converts typed failures into OpenAI error objects.
-      return mapError(error);
+      return failureResponse(error);
     }
   };

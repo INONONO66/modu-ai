@@ -4,14 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "ask": "bun run src/cli.ts",
-    "models": "bun run src/models-cli.ts",
-    "serve": "bun run src/server.ts",
+    "ask": "bun run src/cli.ts ask",
+    "institutions": "bun run src/cli.ts institutions",
+    "models": "bun run src/cli.ts models",
+    "serve": "bun run src/cli.ts serve",
     "check": "bunx oxlint --deny-warnings src test && bunx oxfmt --check src test package.json tsconfig.json .oxfmtrc.json && bunx tsc --noEmit && bun test",
     "format": "bunx oxfmt --write ."
   },
   "dependencies": {
-    "ky": "^1.12.0",
     "zod": "^4.1.12"
   },
   "devDependencies": {

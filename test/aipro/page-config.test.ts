@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { AiproProtocolError } from '../src/errors.ts';
-import { countSetting, isOn, parseInstanceConfig } from '../src/page-config.ts';
-import { botId } from '../src/types.ts';
+import { countSetting, isOn, parseInstanceConfig } from '../../src/aipro/page-config.ts';
+import { UpstreamProtocolError } from '../../src/core/errors.ts';
 
 const page = `<!doctype html>
 <script>
@@ -21,16 +20,15 @@ const page = `<!doctype html>
 </script>`;
 
 describe('parseInstanceConfig', () => {
-  test('페이지의 DB명·봇 ID·검색 설정을 읽는다', () => {
+  test('페이지의 DB명과 검색 설정을 읽는다', () => {
     const config = parseInstanceConfig(page);
 
     expect(config.dbName).toBe('bucheon');
-    expect(config.botId).toBe(botId('77074af9-5ede-4f12-8581-8f1390ca47c2'));
     expect(config.settings['search_default_model']).toBe('qwen3.8-27b-fp8');
   });
 
   test('설정 블록이 없으면 프로토콜 오류를 던진다', () => {
-    expect(() => parseInstanceConfig('<html>설정 없음</html>')).toThrow(AiproProtocolError);
+    expect(() => parseInstanceConfig('<html>설정 없음</html>')).toThrow(UpstreamProtocolError);
   });
 });
 
